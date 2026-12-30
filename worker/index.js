@@ -27,14 +27,16 @@ import {
 } from './http.js';
 import { ensureSchema } from './schema.js';
 import { previewSchedule } from './schedule.js';
+import { syncScheduler, triggerSchedulerRun } from './scheduler-client.js';
 import {
   exportLogsCsv,
   getAccountLogs,
   getOverview,
   queryLogs,
   runAccountNow,
-  runScheduler,
 } from './service.js';
+
+export { Scheduler } from './scheduler-do.js';
 
 function parseId(raw) {
   const id = Number(raw);
@@ -135,12 +137,14 @@ async function route(request, env, url) {
   if (pathname === '/api/accounts' && method === 'POST') {
     const body = await readJson(request);
     const account = await createAccount(env, body);
+    await syncScheduler(env);
     return json({ account }, 201);
   }
 
   if (pathname === '/api/accounts/batch' && method === 'POST') {
     const body = await readJson(request);
     const result = await batchCreateAccounts(env, body);
+    await syncScheduler(env);
     return json(result, 201);
   }
 
@@ -157,10 +161,12 @@ async function route(request, env, url) {
     if (!action && method === 'PATCH') {
       const body = await readJson(request);
       const account = await updateAccount(env, id, body);
+      await syncScheduler(env);
       return json({ account });
     }
     if (!action && method === 'DELETE') {
       await deleteAccount(env, id);
+      await syncScheduler(env);
       return json({ ok: true });
     }
     if (action === 'run' && method === 'POST') {
@@ -211,7 +217,7 @@ async function route(request, env, url) {
   }
 
   if (pathname === '/api/tasks/run-due' && method === 'POST') {
-    return json(await runScheduler(env, { now: Date.now() }));
+    return json(await triggerSchedulerRun(env));
   }
 
   throw new HttpError(404, 'not_found', '接口不存在');
@@ -229,29 +235,5 @@ export default {
     } catch (err) {
       return errorResponse(err);
     }
-  },
-
-  async scheduled(controller, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        try {
-          await ensureSchema(env);
-          const summary = await runScheduler(env);
-          console.log(
-            '[cron]',
-            JSON.stringify({
-              cron: controller?.cron,
-              locked: summary.locked,
-              due: summary.due,
-              executed: summary.executed,
-              succeeded: summary.succeeded,
-              failed: summary.failed,
-            }),
-          );
-        } catch (err) {
-          console.error('[cron] tick failed:', err?.message || err);
-        }
-      })(),
-    );
   },
 };

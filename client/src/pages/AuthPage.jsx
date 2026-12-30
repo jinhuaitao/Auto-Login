@@ -80,7 +80,7 @@ export default function AuthPage({ status, onAuthed, notify }) {
 
         <div className="auth-hero-copy">
           <span className="eyebrow-pill">
-            <span className="pulse-dot" /> Cloudflare Workers · 自动登录调度
+            <span className="pulse-dot" /> Cloudflare Workers · Durable Objects 调度
           </span>
           <h1>
             让每一次登录，
@@ -97,7 +97,7 @@ export default function AuthPage({ status, onAuthed, notify }) {
               </span>
               <div>
                 <strong>每个账号独立调度</strong>
-                <small>支持 Cron 表达式与固定间隔，精确到分钟</small>
+                <small>支持 Cron 表达式与固定间隔，由 Alarm 精确唤醒</small>
               </div>
             </li>
             <li>
@@ -115,7 +115,7 @@ export default function AuthPage({ status, onAuthed, notify }) {
               </span>
               <div>
                 <strong>执行全程留痕</strong>
-                <small>成功、失败、耗时与调度心跳一目了然</small>
+                <small>成功、失败、耗时与下次唤醒时间一目了然</small>
               </div>
             </li>
           </ul>

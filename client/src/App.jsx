@@ -27,7 +27,7 @@ import PasswordModal from './components/PasswordModal.jsx';
 
 const PAGES = ['overview', 'accounts', 'logs'];
 const PAGE_META = {
-  overview: { title: '总览', subtitle: '账号运行状态与调度器心跳一览' },
+  overview: { title: '总览', subtitle: '账号运行状态与调度器排程一览' },
   accounts: { title: '账号管理', subtitle: '维护登录凭据，为每个账号配置独立的执行计划' },
   logs: { title: '登录日志', subtitle: '查看每次登录的执行状态、耗时与结果' },
 };
@@ -258,10 +258,10 @@ export default function App() {
             <span className="ssc-icon">
               <TimerReset size={15} />
             </span>
-            <span>自动调度</span>
-            <span className="ssc-tag">每分钟</span>
+            <span>Alarm 调度</span>
+            <span className="ssc-tag">按计划</span>
           </div>
-          <p>Cron Trigger 每分钟检查一次到期账号，按各自计划独立执行。</p>
+          <p>Durable Object Alarm 在最早到期时自动唤醒，按账号计划执行并重排下一次，无需原生 Cron Trigger。</p>
           <a href="https://platform.agentscope.io" target="_blank" rel="noopener noreferrer">
             platform.agentscope.io <ArrowUpRight size={13} />
           </a>

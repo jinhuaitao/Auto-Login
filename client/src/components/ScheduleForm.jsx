@@ -215,7 +215,7 @@ export default function ScheduleForm({ value, onChange, disabled = false }) {
 
       <p className="field-hint">
         <Info size={14} />
-        平台每分钟检查一次到期任务，实际执行时间可能比计划晚 1 分钟以内；时间均为未来时间，不会补跑过去漏掉的计划。
+        调度器由 Durable Object Alarm 驱动，会在计划时间点附近自动唤醒；如遇平台延迟，实际执行时间可能略有推迟。时间均为未来时间，不会补跑过去漏掉的计划。
       </p>
     </div>
   );

@@ -1734,6 +1734,15 @@ code {
   background: #f59e0b;
 }
 
+.live-pill.is-idle {
+  background: #eef2f7;
+  color: #64748b;
+}
+
+.live-pill.is-idle .pulse-dot {
+  background: #94a3b8;
+}
+
 .scheduler-card {
   display: flex;
   flex-direction: column;

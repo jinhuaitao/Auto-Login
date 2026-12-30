@@ -4,39 +4,49 @@
 
 > 自动登录严格走目标站点的正常登录接口，不绕过验证码、二次验证或其他访问控制。请确保你拥有所管理账号的合法使用权，并遵守目标站点的服务条款。
 
+## 界面预览
+
+| 总览 | 账号管理 |
+| --- | --- |
+| ![总览](docs/screenshots/overview.png) | ![账号管理](docs/screenshots/accounts.png) |
+| 登录日志 | 首次初始化 / 登录 |
+| ![登录日志](docs/screenshots/logs.png) | ![登录](docs/screenshots/login.png) |
+
 ## 功能
 
 - **账号管理**：添加、编辑、删除、启用/停用、搜索与筛选；批量导入（每行 `账号----密码`，也支持 Tab / 英文逗号分隔，支持读取 TXT / CSV 文件）。
 - **独立调度**：每个账号可单独选择 Cron 表达式（5 字段）或固定间隔（分钟 / 小时 / 天），支持 IANA 时区（默认 `Asia/Shanghai`），保存前可预览未来 5 次执行时间。
-- **自动登录**：Worker Cron Trigger 每分钟检查一次到期账号，原子认领后调用目标站点登录接口，并用返回的访问令牌调用用户信息接口校验会话。
+- **自动登录**：由 Durable Object Alarm 在最早到期的账号时间点自动唤醒，原子认领后调用目标站点登录接口，并用返回的访问令牌调用用户信息接口校验会话。**不使用 Cloudflare 原生 Cron Trigger**。
 - **执行日志**：记录触发方式（定时 / 手动）、状态、HTTP 状态码、耗时、结果信息、错误码、目标用户；支持按账号、状态、触发方式、时间范围、关键词筛选，分页与 CSV 导出。
-- **总览仪表盘**：账号数量、今日成功/失败、近 7 天成功率与趋势图、即将执行列表、最近执行、调度器心跳。
+- **总览仪表盘**：账号数量、今日成功/失败、近 7 天成功率与趋势图、即将执行列表、最近执行、下次 Alarm 唤醒时间与上次执行状态。
 - **安全**：账号密码使用 AES-256-GCM 加密后存入 D1，接口永不回显；管理员密码 PBKDF2-SHA256 加盐哈希；随机会话 Cookie（HttpOnly / SameSite=Lax / HTTPS 下 Secure）；登录失败限流；同源校验；CSP 等安全响应头。
 
 ## 技术栈与结构
 
-- **运行时**：Cloudflare Workers + D1 + Workers Static Assets + Cron Triggers
-- **后端**：原生 ESM JavaScript（`worker/`），`cron-parser` 负责按时区计算 Cron
+- **运行时**：Cloudflare Workers + D1 + Durable Objects（Alarm 调度）+ Workers Static Assets；`wrangler.jsonc` 中没有 `triggers.crons`
+- **后端**：原生 ESM JavaScript（`worker/`），`cron-parser` 负责按时区计算每个账号的 Cron 表达式
 - **前端**：React 19 + Vite 7（`client/`），无外部字体 / CDN 依赖
-- **测试**：`node:test` + Wrangler 本地 D1（21 个后端用例）、Playwright Core + 本机 Chrome（浏览器端到端）
+- **测试**：`node:test` + Wrangler 本地 D1（25 个后端用例）、Playwright Core + 本机 Chrome（浏览器端到端）
 
 ```text
 .
 ├── worker/
-│   ├── index.js       # Worker 入口：API 路由、scheduled 处理器
+│   ├── index.js       # Worker 入口：API 路由、Durable Object 类导出
+│   ├── scheduler-do.js     # Scheduler Durable Object：Alarm、同步、到期执行与重排
+│   ├── scheduler-client.js # Worker 侧调用调度器（sync / status / run-due）
 │   ├── schema.js      # D1 表结构（首次请求时自动初始化）
 │   ├── auth.js        # 管理员初始化/登录/会话/限流/改密
 │   ├── crypto.js      # PBKDF2 口令哈希、AES-256-GCM 凭据加解密
 │   ├── accounts.js    # 账号 CRUD、批量解析与导入
-│   ├── schedule.js    # Cron / 固定间隔校验、下一次执行时间计算
+│   ├── schedule.js    # 账号 Cron 表达式 / 固定间隔校验与下一次执行时间计算
 │   ├── target.js      # AgentScope Platform 登录客户端
-│   ├── service.js     # 手动执行、定时调度、日志、总览、CSV 导出
+│   ├── service.js     # 到期执行、日志、总览、CSV 导出
 │   └── http.js        # JSON 响应、错误、Cookie、同源校验
 ├── client/            # React 管理界面
 ├── tests/
 │   ├── worker.test.cjs
 │   └── e2e.cjs
-├── wrangler.jsonc     # Worker、D1 自动绑定、静态资源、每分钟 Cron
+├── wrangler.jsonc     # Worker、D1 自动绑定、Durable Object 绑定与迁移、静态资源
 ├── vite.config.js
 ├── .dev.vars.example
 └── package.json
@@ -60,13 +70,9 @@ npm run dev
 
 首次打开页面会进入「创建管理员账号」，创建后即可使用。本地 D1 数据保存在 `.wrangler/state/`。
 
-> 本地 `wrangler dev` **不会自动触发 Cron**。可在总览页点击「立即检查到期任务」，或执行：
+> 本地 `wrangler dev` 会启动 `Scheduler` Durable Object，**Alarm 会自动按时触发**，无需额外定时器。也可以在总览页点击「立即检查到期任务」手动触发一次。
 >
-> ```bash
-> curl http://127.0.0.1:8787/cdn-cgi/local/scheduled
-> ```
->
-> 线上部署后由 Cloudflare Cron Trigger 每分钟自动调用 `scheduled` 处理器。
+> 线上部署后同样由 Durable Object Alarm 驱动，不需要也不会创建 Cloudflare Cron Trigger。
 
 常用命令：
 
@@ -96,11 +102,12 @@ npm run deploy
 部署说明：
 
 1. `wrangler.jsonc` 中的 D1 绑定故意**不写 `database_id`**，首次 `wrangler deploy` 会自动创建并绑定名为 `agentscope-auto-login` 前缀的 D1 数据库；Wrangler 会把生成的 ID 写回配置文件。
-2. 数据表在第一次 API 请求或 Cron 触发时通过 `CREATE TABLE IF NOT EXISTS` 自动创建，**无需单独执行迁移**。
-3. `triggers.crons` 已配置为 `["* * * * *"]`（每分钟），部署后自动生效；总览页的「调度器」卡片会显示心跳，用于确认 Cron 是否在运行。
-4. 部署完成后访问 Wrangler 输出的 `https://agentscope-auto-login.<你的子域>.workers.dev`，创建管理员即可。
-5. 如果通过 **Cloudflare Dashboard 连接 GitHub** 部署：资源同样会被自动创建，但 `database_id` 不会写回仓库。之后若改用本地 `wrangler deploy`，需要先把 Dashboard 中的 D1 ID 填回 `wrangler.jsonc`，否则会再创建一套空数据库。
-6. **`CREDENTIALS_KEY` 必须妥善保存且保持不变**。更换密钥后，已有账号的密文将无法解密；此时手动执行会记录「凭据解密失败」，需要编辑账号重新保存密码。
+2. 数据表在第一次 API 请求或调度器首次访问时通过 `CREATE TABLE IF NOT EXISTS` 自动创建，**无需单独执行 D1 迁移**。
+3. `wrangler.jsonc` 通过 `durable_objects.bindings` 绑定 `Scheduler` 类，并用 `migrations`（`new_sqlite_classes`，标签 `v1`）在首次部署时自动创建 SQLite 存储的 Durable Object，**不需要手动创建命名空间或执行迁移命令**。
+4. 部署配置中**没有 `triggers.crons`**，不会产生任何 Cloudflare Cron Trigger。新增、修改、删除或启用账号后，Worker 会调用调度器的 `/sync` 接口，按最早的 `next_run_at` 设置 Alarm；Alarm 触发后自动执行到期账号并重排下一次。
+5. 部署完成后访问 Wrangler 输出的 `https://agentscope-auto-login.<你的子域>.workers.dev`，创建管理员即可。总览页「调度器」卡片会显示「已排程 / 空闲 / 上次执行异常」以及下次唤醒时间。
+6. 如果通过 **Cloudflare Dashboard 连接 GitHub** 部署：资源同样会被自动创建，但 `database_id` 不会写回仓库。之后若改用本地 `wrangler deploy`，需要先把 Dashboard 中的 D1 ID 填回 `wrangler.jsonc`，否则会再创建一套空数据库。
+7. **`CREDENTIALS_KEY` 必须妥善保存且保持不变**。更换密钥后，已有账号的密文将无法解密；此时手动执行会记录「凭据解密失败」，需要编辑账号重新保存密码。
 
 ### 环境变量
 
@@ -108,7 +115,7 @@ npm run deploy
 | --- | --- | --- | --- |
 | `CREDENTIALS_KEY` | Secret | 无（必需） | 32 字节密钥，Base64 或 64 位 Hex；未配置时无法保存/解密账号密码，界面会提示 |
 | `TARGET_BASE_URL` | Var | `https://platform.agentscope.io` | 目标站点地址，仅允许 HTTPS |
-| `LOG_RETENTION_DAYS` | Var | `90` | 登录日志保留天数，`0` 表示不自动清理（每次调度 tick 清理过期日志） |
+| `LOG_RETENTION_DAYS` | Var | `90` | 登录日志保留天数，`0` 表示不自动清理（每次调度执行时清理过期日志） |
 
 修改 `vars` 可直接编辑 `wrangler.jsonc` 后重新部署；修改 `CREDENTIALS_KEY` 使用 `npx wrangler secret put CREDENTIALS_KEY`。
 
@@ -141,15 +148,19 @@ npm run deploy
 
 ## 调度机制
 
-- **触发频率**：Cloudflare Cron Trigger `* * * * *`，每分钟执行一次 `scheduled()`。
-- **到期判断**：`accounts.next_run_at <= 当前时间` 且 `enabled = 1`。
+- **调度核心**：全局唯一的 `Scheduler` Durable Object（实例名 `global`）持有 Alarm，**完全不使用 Cloudflare Cron Trigger**，也没有 `scheduled()` 处理器。
+- **数据源**：D1 `accounts.next_run_at` 是唯一事实来源；调度器只保存「下一次唤醒时间」这一个 Alarm。
+- **自动排程**：新增、修改、删除、启用/停用账号或批量导入后，Worker 调用 DO 的 `/sync`，查询 `MIN(next_run_at) WHERE enabled = 1` 并 `setAlarm(最早时间)`；没有启用账号时调用 `deleteAlarm()`。
+- **到期执行**：Alarm 触发后调用 `alarm()`，按 `next_run_at <= 当前时间` 取到期账号，每批最多 25 个、批内并发 4，单次唤醒最多连续处理 8 批（200 个账号）；超过上限的剩余账号会把 Alarm 设在过去时间，由 Cloudflare 立即再次唤醒继续处理。
 - **原子认领**：先用条件 `UPDATE ... WHERE id = ? AND enabled = 1 AND next_run_at = ?` 推进 `next_run_at`，更新成功才执行登录，避免并发重复执行。
-- **并发保护**：`scheduler_locks` 表实现 3 分钟租约的全局锁；同一时刻只有一个调度 tick 在工作，进程异常退出后锁会自动过期。
-- **每 tick 上限**：最多处理 25 个到期账号，内部并发 4；若同一分钟到期账号超过 25 个，剩余账号在后续分钟继续执行（日志时间会略晚于计划时间）。
-- **Cron 表达式**：标准 5 字段（分 时 日 月 周），按账号所选 IANA 时区计算；修改计划或重新启用时，从当前时间起计算下一次执行，不补跑过去的时间。
+- **并发保护**：`scheduler_locks` 表实现 3 分钟租约的全局锁，防止手动检查与 Alarm 重叠执行；进程异常退出后锁会自动过期。
+- **执行后重排**：每批执行结束后再次查询最早 `next_run_at` 并更新 Alarm；若执行抛错，会在 60 秒后重试，避免调度器失去后续唤醒。
+- **状态自愈**：总览接口读取 DO 的 `/status` 时会对比 D1 最早到期时间与已存 Alarm，不一致时立即纠正。
+- **账号 Cron 表达式**：标准 5 字段（分 时 日 月 周），按账号所选 IANA 时区计算（`cron-parser`）；修改计划或重新启用时，从当前时间起计算下一次执行，不补跑过去的时间。
 - **固定间隔**：从计划时间点起保持节奏（例如每 5 分钟，到期后下一次为原定时间 + 5 分钟）；若服务中断导致错过多个周期，只从当前时间重新起算，不会集中补跑。
-- **手动执行**：不影响 `next_run_at`，不改变原有调度节奏；停用账号也可以手动执行测试。
-- **调度心跳**：每次 tick 更新 `scheduler_state`，总览页超过 150 秒没有心跳会显示「等待心跳」提示。
+- **手动执行**：账号的「立即执行」不影响 `next_run_at`；总览页「立即检查到期任务」经由同一个 DO 实例串行执行并重排 Alarm。
+- **状态记录**：每次调度执行更新 `scheduler_state`（上次触发时间、到期数、执行数、错误），总览页显示「已排程 / 空闲 / 上次执行异常」、下次唤醒时间与上次执行结果。
+- **触发精度**：Cloudflare 可能对 Alarm 有少量延迟（通常数秒内），实际执行时间以日志为准；时间均为未来时间，不会补跑过去漏掉的计划。
 
 ## 批量导入格式
 
@@ -182,7 +193,7 @@ user4@example.com,pass4
 | POST | `/api/auth/logout` | 退出并吊销当前会话 |
 | GET | `/api/auth/me` | 当前管理员信息 |
 | POST | `/api/auth/password` | 修改管理员密码（吊销其他会话） |
-| GET | `/api/overview` | 总览统计、趋势、即将执行、最近日志、调度心跳 |
+| GET | `/api/overview` | 总览统计、趋势、即将执行、最近日志、下次 Alarm 唤醒时间与调度状态 |
 | GET | `/api/accounts` | 账号列表（不含密码） |
 | POST | `/api/accounts` | 新增账号 |
 | POST | `/api/accounts/batch` | 批量导入 |
@@ -192,7 +203,7 @@ user4@example.com,pass4
 | GET | `/api/logs` | 日志分页查询（`page`、`pageSize`、`accountId`、`status`、`triggerType`、`search`、`from`、`to`） |
 | GET | `/api/logs/export` | 按同样筛选条件导出 CSV（最多 5000 条） |
 | POST | `/api/schedules/preview` | 校验调度配置并预览未来 5 次执行时间 |
-| POST | `/api/tasks/run-due` | 立即执行一次到期检查（等价于手动触发一个调度 tick） |
+| POST | `/api/tasks/run-due` | 经由 Scheduler Durable Object 立即执行一次到期检查并重排 Alarm |
 
 ## 安全说明
 
@@ -209,13 +220,13 @@ user4@example.com,pass4
 - 账号密码必须可逆加密才能自动登录；因此 Cloudflare 账号与 `CREDENTIALS_KEY` 的安全性至关重要。
 - 仅支持单管理员，无多租户 / 角色权限。
 - 没有短信 / 邮箱二次验证或验证码处理能力。
-- 单次 Cron tick 最多处理 25 个到期账号，账号量很大且集中在同一分钟时会有延迟。
-- Cloudflare Workers 免费套餐的 CPU / 子请求限制请按实际账号规模评估；每个账号一次登录约产生 2 个外部子请求。
+- 调度依赖 Durable Objects Alarm：单次唤醒最多连续处理 8 批（200 个到期账号），更多到期账号会通过立即再次唤醒继续处理；Alarm 触发时间可能有少量延迟，且受 Cloudflare Durable Objects 与 D1 的套餐配额约束。
+- 不使用 Cloudflare 原生 Cron Trigger，因此不需要、也不会配置 `triggers.crons`；账号自身的 Cron 表达式仅作为「下一次执行时间」的计算规则。
 
 ## 测试
 
 ```bash
-# 后端 21 个测试（本地 D1 + 假的目标站点 fetch，不访问外网）
+# 后端 25 个测试（本地 D1 + 假的目标站点 fetch，不访问外网）
 npm test
 
 # 构建 + Worker dry-run
@@ -230,7 +241,9 @@ npm run dev
 node tests/e2e.cjs
 ```
 
-`tests/e2e.cjs` 覆盖：首次初始化、添加账号、真实目标站点失败登录（无效凭据 → 401 → 日志）、账号详情抽屉、批量导入结果、编辑为固定间隔、停用、总览、日志展开、CSV 下载、改密弹窗、登出 / 错误密码 / 重新登录、删除确认，以及移动端布局溢出检查。
+`tests/e2e.cjs` 覆盖：首次初始化、添加账号、真实目标站点失败登录（无效凭据 → 401 → 日志）、账号详情抽屉、批量导入结果、编辑为固定间隔、停用、总览调度状态、手动到期检查、日志展开、CSV 下载、改密弹窗、登出 / 错误密码 / 重新登录、删除确认，以及移动端布局溢出检查。
+
+后端测试中与调度相关的用例覆盖：账号增删改触发 `/sync`、Alarm 按最早到期时间设置/移动/清除、`/status` 自愈、Alarm 自动执行并重排、超过 25 个到期账号的分批处理、并发锁、Cron 时区计算与固定间隔节奏。
 
 > 端到端测试会写入本地 D1 数据；重新运行前可删除 `.wrangler/state/` 重置本地数据。它假设当前尚未初始化管理员。
 

@@ -119,6 +119,76 @@ function makeTarget(overrides = {}) {
   return { calls, fetchImpl };
 }
 
+function makeFakeSchedulerBinding() {
+  const calls = [];
+  const stub = {
+    async fetch(url, init = {}) {
+      const pathname = new URL(String(url)).pathname;
+      calls.push({ path: pathname, method: init.method || 'GET' });
+      if (pathname === '/run-due') {
+        return jsonResponse({
+          locked: false,
+          due: 2,
+          executed: 2,
+          succeeded: 2,
+          failed: 0,
+          skipped: 0,
+          errors: [],
+          batches: 1,
+          durationMs: 5,
+          nextAlarmAt: null,
+        });
+      }
+      return jsonResponse({ alarmAt: null, nextRunAt: null, now: Date.now() });
+    },
+  };
+  return {
+    calls,
+    binding: {
+      idFromName(name) {
+        calls.push({ path: '/idFromName', name });
+        return name;
+      },
+      get() {
+        return stub;
+      },
+    },
+  };
+}
+
+function makeDoState(initialAlarm = null) {
+  let alarm = initialAlarm;
+  const operations = [];
+  return {
+    state: {
+      storage: {
+        async getAlarm() {
+          return alarm;
+        },
+        async setAlarm(timestamp) {
+          alarm = timestamp;
+          operations.push({ op: 'set', timestamp });
+        },
+        async deleteAlarm() {
+          alarm = null;
+          operations.push({ op: 'delete' });
+        },
+      },
+    },
+    operations,
+    get alarm() {
+      return alarm;
+    },
+  };
+}
+
+function makeSchedulerDo(fetchImpl) {
+  const doState = makeDoState();
+  const instance = new worker.Scheduler(doState.state, testEnv);
+  instance.fetchImpl = fetchImpl;
+  return { instance, doState };
+}
+
 before(async () => {
   stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asl-test-'));
   proxy = await getPlatformProxy({
@@ -796,7 +866,9 @@ describe('手动执行、日志与总览', () => {
     assert.equal(res.data.chart[6].failed, 1);
     assert.equal(res.data.recentLogs.length, 2);
     assert.equal(res.data.upcoming.length, 1);
-    assert.equal(res.data.scheduler.lastTickAt, null);
+    assert.equal(res.data.scheduler.mode, 'alarm');
+    assert.equal(res.data.scheduler.lastRunAt, null);
+    assert.equal(res.data.scheduler.nextAlarmAt, created.nextRunAt);
   });
 
   it('CSV 导出包含 BOM、转义引号并防止公式注入', async () => {
@@ -891,9 +963,11 @@ describe('定时调度器', () => {
     assert.equal(second.executed, 0);
 
     const overview = (await c.req('/api/overview')).data;
-    assert.equal(overview.scheduler.lastTickAt, now);
+    assert.equal(overview.scheduler.lastRunAt, now);
     assert.equal(overview.scheduler.lastRunCount, 0);
     assert.equal(overview.scheduler.dueNow, 0);
+    assert.equal(overview.scheduler.nextAlarmAt, now + 60_000);
+    assert.equal(overview.scheduler.nextRunAt, now + 60_000);
   });
 
   it('并发触发时只有一个调度器获得锁，过期锁可被接管', async () => {
@@ -1003,31 +1077,221 @@ describe('定时调度器', () => {
     assert.equal(logs.results[0].status, 'success');
   });
 
-  it('scheduled 入口通过 waitUntil 执行并更新心跳', async () => {
+  it('账号增删改会同步 Durable Object，手动到期检查经由调度器执行', async () => {
+    const fake = makeFakeSchedulerBinding();
+    const envWithScheduler = { ...testEnv, SCHEDULER: fake.binding };
     const c = await setupAdmin();
-    const a = (await createAccount(c, 'cron-entry@example.com', 'pw')).data.account;
-    const now = Date.now();
+    assert.equal(worker.default.scheduled, undefined, 'no native Cron Trigger handler');
+
+    let res = await c.req('/api/accounts', {
+      method: 'POST',
+      env: envWithScheduler,
+      body: { account: 'sync@example.com', password: 'pw', ...DEFAULT_SCHEDULE },
+    });
+    assert.equal(res.res.status, 201);
+    const id = res.data.account.id;
+    assert.equal(fake.calls.filter((call) => call.path === '/sync').length, 1);
+    assert.ok(fake.calls.some((call) => call.path === '/idFromName' && call.name === 'global'));
+
+    res = await c.req(`/api/accounts/${id}`, {
+      method: 'PATCH',
+      env: envWithScheduler,
+      body: { enabled: false },
+    });
+    assert.equal(res.res.status, 200);
+    assert.equal(fake.calls.filter((call) => call.path === '/sync').length, 2);
+
+    res = await c.req('/api/tasks/run-due', { method: 'POST', env: envWithScheduler });
+    assert.equal(res.res.status, 200);
+    assert.equal(res.data.executed, 2);
+    assert.equal(fake.calls.at(-1).path, '/run-due');
+
+    res = await c.req('/api/accounts/batch', {
+      method: 'POST',
+      env: envWithScheduler,
+      body: { ...DEFAULT_SCHEDULE, text: 'batch-sync@example.com----pw' },
+    });
+    assert.equal(res.res.status, 201);
+    assert.equal(fake.calls.filter((call) => call.path === '/sync').length, 3);
+
+    res = await c.req(`/api/accounts/${id}`, { method: 'DELETE', env: envWithScheduler });
+    assert.equal(res.res.status, 200);
+    assert.equal(fake.calls.filter((call) => call.path === '/sync').length, 4);
+
+    // Without the Durable Object binding the manual trigger reports a clear error.
+    res = await c.req('/api/tasks/run-due', { method: 'POST' });
+    assert.equal(res.res.status, 503);
+    assert.equal(res.data.error.code, 'scheduler_unavailable');
+  });
+
+  it('Scheduler DO 按最早到期时间设置、移动并清除 Alarm', async () => {
+    const c = await setupAdmin();
+    const a = (await createAccount(c, 'later@example.com', 'pw', {
+      scheduleType: 'interval',
+      intervalValue: 6,
+      intervalUnit: 'hours',
+    })).data.account;
+    const b = (await createAccount(c, 'sooner@example.com', 'pw', {
+      scheduleType: 'interval',
+      intervalValue: 2,
+      intervalUnit: 'hours',
+    })).data.account;
+    assert.ok(b.nextRunAt < a.nextRunAt);
+
+    const doState = makeDoState();
+    const instance = new worker.Scheduler(doState.state, testEnv);
+
+    let res = await instance.fetch(new Request('https://scheduler.internal/sync', { method: 'POST' }));
+    assert.equal(res.status, 200);
+    let data = await res.json();
+    assert.equal(data.alarmAt, b.nextRunAt);
+    assert.equal(data.nextRunAt, b.nextRunAt);
+    assert.equal(doState.alarm, b.nextRunAt);
+
+    // Disabling the earliest account moves the Alarm to the next account.
+    await c.req(`/api/accounts/${b.id}`, { method: 'PATCH', body: { enabled: false } });
+    res = await instance.fetch(new Request('https://scheduler.internal/sync', { method: 'POST' }));
+    data = await res.json();
+    assert.equal(data.alarmAt, a.nextRunAt);
+    assert.equal(doState.alarm, a.nextRunAt);
+
+    // /status self-heals if D1 changed without a sync.
+    const manuallyMoved = a.nextRunAt + 3_600_000;
     await testEnv.DB.prepare('UPDATE accounts SET next_run_at = ? WHERE id = ?')
-      .bind(now - 1000, a.id)
+      .bind(manuallyMoved, a.id)
       .run();
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = makeTarget().fetchImpl;
-    let pending;
-    try {
-      worker.default.scheduled({ cron: '* * * * *' }, testEnv, {
-        waitUntil(promise) {
-          pending = promise;
-        },
-      });
-      assert.ok(pending instanceof Promise);
-      await pending;
-    } finally {
-      globalThis.fetch = realFetch;
-    }
+    res = await instance.fetch(new Request('https://scheduler.internal/status', { method: 'GET' }));
+    data = await res.json();
+    assert.equal(data.alarmAt, manuallyMoved);
+    assert.equal(doState.alarm, manuallyMoved);
+
+    // No enabled accounts left -> Alarm is cleared.
+    await c.req(`/api/accounts/${a.id}`, { method: 'PATCH', body: { enabled: false } });
+    res = await instance.fetch(new Request('https://scheduler.internal/sync', { method: 'POST' }));
+    data = await res.json();
+    assert.equal(data.alarmAt, null);
+    assert.equal(data.nextRunAt, null);
+    assert.equal(doState.alarm, null);
+    assert.ok(doState.operations.some((entry) => entry.op === 'delete'));
+  });
+
+  it('Alarm 自动处理到期账号、推进计划并排程下一次', async () => {
+    const c = await setupAdmin();
+    const due = (await createAccount(c, 'alarm-due@example.com', 'pw', {
+      scheduleType: 'interval',
+      intervalValue: 5,
+      intervalUnit: 'minutes',
+    })).data.account;
+    const later = (await createAccount(c, 'alarm-later@example.com', 'pw', {
+      scheduleType: 'interval',
+      intervalValue: 5,
+      intervalUnit: 'minutes',
+    })).data.account;
+    const now = Date.now();
+    const dueAt = now - 10_000;
+    const laterAt = now + 120_000;
+    await testEnv.DB.prepare('UPDATE accounts SET next_run_at = ? WHERE id = ?').bind(dueAt, due.id).run();
+    await testEnv.DB.prepare('UPDATE accounts SET next_run_at = ? WHERE id = ?')
+      .bind(laterAt, later.id)
+      .run();
+
+    const target = makeTarget();
+    const { instance, doState } = makeSchedulerDo(target.fetchImpl);
+    await instance.alarm();
+
+    assert.equal(target.calls.length, 2);
+    const dueRow = await testEnv.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(due.id).first();
+    const laterRow = await testEnv.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(later.id).first();
+    assert.equal(dueRow.next_run_at, dueAt + 5 * 60_000, 'interval cadence preserved');
+    assert.equal(dueRow.last_status, 'success');
+    assert.equal(laterRow.next_run_at, laterAt);
+    assert.equal(doState.alarm, laterAt, 'next Alarm points at the next enabled account');
+
+    const logs = await testEnv.DB.prepare('SELECT * FROM login_logs').all();
+    assert.equal(logs.results.length, 1);
+    assert.equal(logs.results[0].trigger_type, 'scheduled');
+    assert.equal(logs.results[0].status, 'success');
+
     const state = await testEnv.DB.prepare('SELECT * FROM scheduler_state WHERE id = 1').first();
-    assert.ok(state.last_tick_at >= now);
     assert.equal(state.last_due_count, 1);
     assert.equal(state.last_run_count, 1);
     assert.equal(state.last_error, null);
+    const locks = await testEnv.DB.prepare('SELECT COUNT(*) AS n FROM scheduler_locks').first();
+    assert.equal(locks.n, 0);
+
+    // The next alarm fires when nothing is due yet: no login, alarm stays put.
+    const nextTarget = makeTarget();
+    instance.fetchImpl = nextTarget.fetchImpl;
+    await instance.alarm();
+    assert.equal(nextTarget.calls.length, 0);
+    assert.equal(doState.alarm, laterAt);
+  });
+
+  it('调度锁被占用时 DO 返回 locked 并延后重试，避免立即空转', async () => {
+    const c = await setupAdmin();
+    const a = (await createAccount(c, 'locked@example.com', 'pw')).data.account;
+    const now = Date.now();
+    await testEnv.DB.prepare('UPDATE accounts SET next_run_at = ? WHERE id = ?')
+      .bind(now - 5_000, a.id)
+      .run();
+    await testEnv.DB.prepare(
+      "INSERT INTO scheduler_locks (name, owner, expires_at) VALUES ('scheduler', 'other', ?) ON CONFLICT(name) DO UPDATE SET owner='other', expires_at=excluded.expires_at",
+    )
+      .bind(now + 60_000)
+      .run();
+
+    const target = makeTarget();
+    const { instance, doState } = makeSchedulerDo(target.fetchImpl);
+    const before = Date.now();
+    const summary = await instance.runDue();
+    assert.equal(summary.locked, true);
+    assert.equal(summary.executed, 0);
+    assert.equal(target.calls.length, 0);
+    assert.ok(doState.alarm >= before + 14_000, 'retry alarm is delayed');
+    assert.ok(doState.alarm <= Date.now() + 16_000, 'retry alarm is about 15 seconds out');
+  });
+
+  it('单次唤醒会分批处理超过 25 个到期账号并重排 Alarm', async () => {
+    const c = await setupAdmin();
+    const lines = Array.from({ length: 27 }, (_, i) => `bulk${i}@example.com----pw`).join('\n');
+    const imported = await c.req('/api/accounts/batch', {
+      method: 'POST',
+      body: {
+        scheduleType: 'interval',
+        intervalValue: 5,
+        intervalUnit: 'minutes',
+        timezone: 'Asia/Shanghai',
+        enabled: true,
+        text: lines,
+      },
+    });
+    assert.equal(imported.res.status, 201, JSON.stringify(imported.data));
+    assert.equal(imported.data.added, 27);
+
+    const now = Date.now();
+    await testEnv.DB.prepare('UPDATE accounts SET next_run_at = ?').bind(now - 5_000).run();
+
+    const target = makeTarget();
+    const { instance, doState } = makeSchedulerDo(target.fetchImpl);
+    const res = await instance.fetch(new Request('https://scheduler.internal/run-due', { method: 'POST' }));
+    assert.equal(res.status, 200);
+    const summary = await res.json();
+    assert.equal(summary.batches, 2);
+    assert.equal(summary.due, 27);
+    assert.equal(summary.executed, 27);
+    assert.equal(summary.succeeded, 27);
+    assert.equal(summary.failed, 0);
+    assert.equal(target.calls.length, 54);
+
+    const logs = await testEnv.DB.prepare('SELECT COUNT(*) AS n FROM login_logs').first();
+    assert.equal(logs.n, 27);
+    const remaining = await testEnv.DB.prepare(
+      'SELECT COUNT(*) AS n FROM accounts WHERE next_run_at IS NULL OR next_run_at <= ?',
+    )
+      .bind(Date.now())
+      .first();
+    assert.equal(remaining.n, 0, 'all due accounts were rescheduled into the future');
+    assert.ok(doState.alarm > Date.now(), 'next Alarm is scheduled for the next future run');
+    assert.ok(summary.nextAlarmAt > Date.now());
   });
 });

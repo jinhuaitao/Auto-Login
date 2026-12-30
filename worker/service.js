@@ -9,11 +9,12 @@ import {
   scheduleFromRow,
 } from './schedule.js';
 import { performLogin } from './target.js';
+import { fetchSchedulerStatus } from './scheduler-client.js';
 
 const DAY_MS = 86_400_000;
 const SHANGHAI_OFFSET_MS = 8 * 3_600_000;
 const SCHEDULER_LOCK_TTL_MS = 3 * 60 * 1000;
-const MAX_DUE_PER_TICK = 25;
+export const MAX_DUE_PER_TICK = 25;
 const SCHEDULER_CONCURRENCY = 4;
 
 export function serializeLog(row) {
@@ -348,6 +349,10 @@ export async function getOverview(env, now = Date.now()) {
       `SELECT COUNT(*) AS due FROM accounts
         WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?`,
     ).bind(now),
+    env.DB.prepare(
+      `SELECT MIN(next_run_at) AS next_run_at FROM accounts
+        WHERE enabled = 1 AND next_run_at IS NOT NULL`,
+    ),
   ]);
 
   const accountStats = results[0].results?.[0] || { total: 0, enabled: 0 };
@@ -357,6 +362,8 @@ export async function getOverview(env, now = Date.now()) {
   const upcoming = (results[4].results || []).map(serializeAccount);
   const state = results[5].results?.[0] || null;
   const dueRow = results[6].results?.[0] || { due: 0 };
+  const minNextRunAt = results[7].results?.[0]?.next_run_at ?? null;
+  const schedulerStatus = await fetchSchedulerStatus(env);
 
   const chart = Array.from({ length: 7 }, (_, index) => {
     const dayStart = weekStart + index * DAY_MS;
@@ -403,8 +410,10 @@ export async function getOverview(env, now = Date.now()) {
     upcoming,
     recentLogs,
     scheduler: {
-      cron: '*/1 * * * *',
-      lastTickAt: state?.last_tick_at ?? null,
+      mode: 'alarm',
+      nextAlarmAt: schedulerStatus?.alarmAt ?? minNextRunAt,
+      nextRunAt: schedulerStatus?.nextRunAt ?? minNextRunAt,
+      lastRunAt: state?.last_tick_at ?? null,
       lastDueCount: Number(state?.last_due_count || 0),
       lastRunCount: Number(state?.last_run_count || 0),
       lastError: state?.last_error ?? null,

@@ -100,8 +100,13 @@ export default function OverviewPage({ refreshKey, navigate, notify }) {
 
   const { accounts, today, week, chart, upcoming, recentLogs, scheduler, serverTime } = data;
   const maxTotal = Math.max(1, ...chart.map((d) => d.success + d.failed));
-  const heartbeatAge = scheduler.lastTickAt ? serverTime - scheduler.lastTickAt : null;
-  const heartbeatFresh = heartbeatAge !== null && heartbeatAge < 150_000;
+  const nextAlarmAt = scheduler.nextAlarmAt ?? scheduler.nextRunAt ?? null;
+  const schedulerHasPlan = Boolean(nextAlarmAt);
+  const schedulerStatus = scheduler.lastError
+    ? { cls: 'is-waiting', label: '上次执行异常' }
+    : schedulerHasPlan
+      ? { cls: 'is-live', label: '已排程' }
+      : { cls: 'is-idle', label: '空闲' };
   const successPct = week.successRate === null ? null : Math.round(week.successRate * 100);
 
   return (
@@ -230,10 +235,10 @@ export default function OverviewPage({ refreshKey, navigate, notify }) {
           <div className="card-head">
             <div>
               <h2>调度器</h2>
-              <p>Cloudflare Cron Trigger · 每分钟</p>
+              <p>Durable Objects Alarm · 无需原生 Cron Trigger</p>
             </div>
-            <span className={`live-pill ${heartbeatFresh ? 'is-live' : 'is-waiting'}`}>
-              <span className="pulse-dot" /> {heartbeatFresh ? '运行正常' : '等待心跳'}
+            <span className={`live-pill ${schedulerStatus.cls}`}>
+              <span className="pulse-dot" /> {schedulerStatus.label}
             </span>
           </div>
 
@@ -243,21 +248,24 @@ export default function OverviewPage({ refreshKey, navigate, notify }) {
                 <TimerReset size={21} />
               </span>
               <div>
-                <strong>每分钟检查到期任务</strong>
-                <small>按账号各自计划独立触发，互不影响</small>
+                <strong>按账号计划精确唤醒</strong>
+                <small>最早到期时自动触发，执行后自动排程下一次</small>
               </div>
             </div>
             <dl className="scheduler-facts">
               <div>
-                <dt>上次心跳</dt>
+                <dt>下次唤醒</dt>
                 <dd>
-                  {scheduler.lastTickAt ? (
+                  {nextAlarmAt ? (
                     <>
-                      {fmtPast(scheduler.lastTickAt, serverTime)}
-                      <small>{fmtDateTime(scheduler.lastTickAt, { seconds: false, year: false })}</small>
+                      {fmtFuture(nextAlarmAt, serverTime)}
+                      <small>{fmtDateTime(nextAlarmAt, { seconds: false, year: false })}</small>
                     </>
                   ) : (
-                    '尚未收到'
+                    <>
+                      暂无计划
+                      <small>启用账号后自动排程</small>
+                    </>
                   )}
                 </dd>
               </div>
@@ -265,14 +273,26 @@ export default function OverviewPage({ refreshKey, navigate, notify }) {
                 <dt>当前到期</dt>
                 <dd className={scheduler.dueNow > 0 ? 'text-warning' : ''}>
                   {scheduler.dueNow} 个账号
-                  <small>等待下次检查</small>
+                  <small>{scheduler.dueNow > 0 ? 'Alarm 将立即处理' : '等待下次唤醒'}</small>
                 </dd>
               </div>
               <div>
                 <dt>上次执行</dt>
                 <dd>
-                  {scheduler.lastRunCount} 个账号
-                  <small>到期 {scheduler.lastDueCount} 个</small>
+                  {scheduler.lastRunAt ? (
+                    <>
+                      {scheduler.lastRunCount} 个账号
+                      <small>
+                        {fmtPast(scheduler.lastRunAt, serverTime)} ·{' '}
+                        {fmtDateTime(scheduler.lastRunAt, { seconds: false, year: false })}
+                      </small>
+                    </>
+                  ) : (
+                    <>
+                      尚未触发
+                      <small>到期或手动检查后记录</small>
+                    </>
+                  )}
                 </dd>
               </div>
             </dl>
@@ -295,9 +315,9 @@ export default function OverviewPage({ refreshKey, navigate, notify }) {
           </button>
           <p className="scheduler-hint">
             <Info size={14} />
-            {heartbeatFresh
-              ? '调度器心跳正常。你也可以手动触发一次检查，用于验证配置或本地调试。'
-              : '部署后 Cron 每分钟自动触发。若长时间没有心跳，请检查 Wrangler 的 crons 配置；本地开发可手动触发。'}
+            {schedulerHasPlan
+              ? '新增、修改或删除账号后会自动重排下一次唤醒；Alarm 触发时间可能有少量延迟，属正常现象。'
+              : '启用账号后会自动设置下一次 Alarm；也可以点击上方按钮手动检查一次到期任务。'}
           </p>
         </section>
       </div>
