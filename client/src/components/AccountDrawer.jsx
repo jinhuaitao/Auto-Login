@@ -20,6 +20,7 @@ import {
   fmtDuration,
   fmtFuture,
   fmtPast,
+  formatScore,
   scheduleMain,
   scheduleSummary,
   tzShort,
@@ -183,6 +184,35 @@ export default function AccountDrawer({
                   <span>{account.lastMessage}</span>
                 </div>
               ) : null}
+            </div>
+          </section>
+
+          <section className="drawer-section">
+            <h3>可兑换贡献值</h3>
+            <div className="info-card credits-card">
+              {account.lastRedeemableScore !== null && account.lastRedeemableScore !== undefined ? (
+                <>
+                  <div className="credits-main">
+                    <div>
+                      <span>可兑换贡献值</span>
+                      <strong>{formatScore(account.lastRedeemableScore)}</strong>
+                    </div>
+                    <div className="credits-side">
+                      <span>可用 Credits</span>
+                      <strong>{formatScore(account.lastBalanceCredits)}</strong>
+                    </div>
+                  </div>
+                  <p className="credits-note">
+                    来自最近一次成功登录时目标站点返回的数据（{fmtDateTime(account.lastRunAt)}）。
+                  </p>
+                </>
+              ) : (
+                <p className="credits-empty">
+                  {account.lastStatus === 'failed'
+                    ? '最近一次执行未获取到贡献值，登录成功后会自动显示。'
+                    : '执行一次成功登录后，这里会显示目标站点返回的可兑换贡献值。'}
+                </p>
+              )}
             </div>
           </section>
 

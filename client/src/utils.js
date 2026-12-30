@@ -67,6 +67,13 @@ export function fmtPast(ms, now = Date.now()) {
   return `${Math.floor(diff / 86_400_000)} 天前`;
 }
 
+export function formatScore(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const number = Number(value);
+  if (!Number.isFinite(number)) return String(value);
+  return number.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+}
+
 export function fmtDuration(ms) {
   if (ms === null || ms === undefined) return '—';
   if (ms < 1000) return `${ms} ms`;

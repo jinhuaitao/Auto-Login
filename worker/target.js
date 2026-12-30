@@ -3,6 +3,7 @@ import { sanitizeText } from './http.js';
 export const DEFAULT_TARGET_BASE_URL = 'https://platform.agentscope.io';
 const LOGIN_TIMEOUT_MS = 15_000;
 const USERINFO_TIMEOUT_MS = 10_000;
+const CREDITS_TIMEOUT_MS = 10_000;
 // Use the same browser-style headers as the official web client. Some WAF /
 // risk-control rules reject non-browser User-Agents with a generic 401.
 const BROWSER_USER_AGENT =
@@ -95,6 +96,13 @@ function errorTrace(info) {
   return parts.length ? `（${parts.join(' · ')}）` : '';
 }
 
+function formatNumber(value) {
+  if (!Number.isFinite(value)) return '';
+  return Number.isInteger(value)
+    ? String(value)
+    : value.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
 function baseHeaders(baseUrl) {
   return {
     Accept: 'application/json, text/plain, */*',
@@ -185,15 +193,16 @@ export async function performLogin({ env, account, password, fetchImpl = fetch }
   }
 
   // Verify the issued access token by reading the current user profile.
+  const warnings = [];
   let targetUser = payload.user ? extractTargetUser({ data: payload.user }) : '';
-  let warning = '';
+  const authHeaders = {
+    ...baseHeaders(baseUrl),
+    Authorization: `Bearer ${payload.accessToken}`,
+  };
   try {
     const infoRes = await fetchImpl(`${baseUrl}/api/v1/auth/userinfo`, {
       method: 'GET',
-      headers: {
-        ...baseHeaders(baseUrl),
-        Authorization: `Bearer ${payload.accessToken}`,
-      },
+      headers: authHeaders,
       redirect: 'manual',
       signal: timeoutSignal(USERINFO_TIMEOUT_MS),
     });
@@ -212,21 +221,60 @@ export async function performLogin({ env, account, password, fetchImpl = fetch }
       const name = extractTargetUser(infoBody);
       if (name) targetUser = name;
     } else {
-      warning = `（会话校验返回 HTTP ${infoRes.status}）`;
+      warnings.push(`会话校验返回 HTTP ${infoRes.status}`);
     }
   } catch (err) {
-    warning = isTimeout(err) ? '（会话校验超时）' : '（会话校验暂时不可用）';
+    warnings.push(isTimeout(err) ? '会话校验超时' : '会话校验暂时不可用');
   }
 
+  // Read the redeemable contribution value (and Credits balance) with the
+  // same session token. A failure here does not turn a successful login into
+  // a failed one, but it is surfaced in the message.
+  let redeemableScore = null;
+  let balanceCredits = null;
+  try {
+    const creditsRes = await fetchImpl(`${baseUrl}/api/v1/users/me/credits`, {
+      method: 'GET',
+      headers: authHeaders,
+      redirect: 'manual',
+      signal: timeoutSignal(CREDITS_TIMEOUT_MS),
+    });
+    const creditsText = await creditsRes.text();
+    if (creditsRes.ok) {
+      const creditsBody = parseJsonSafe(creditsText);
+      const credits = unwrapData(creditsBody);
+      if (credits && typeof credits === 'object') {
+        const redeemable = Number(credits.redeemable_score);
+        const balance = Number(credits.balance_credits);
+        if (Number.isFinite(redeemable)) redeemableScore = redeemable;
+        if (Number.isFinite(balance)) balanceCredits = balance;
+      }
+      if (redeemableScore === null) warnings.push('贡献值数据解析失败');
+    } else {
+      warnings.push(`贡献值接口返回 HTTP ${creditsRes.status}`);
+    }
+  } catch (err) {
+    warnings.push(isTimeout(err) ? '贡献值获取超时' : '贡献值暂时无法获取');
+  }
+
+  const scoreHint =
+    redeemableScore !== null
+      ? ` · 可兑换贡献值 ${formatNumber(redeemableScore)}${
+          balanceCredits !== null ? `（可用 Credits ${formatNumber(balanceCredits)}）` : ''
+        }`
+      : '';
+  const warning = warnings.length ? `（${warnings.join('；')}）` : '';
   const expiresHint = payload.expiresIn
     ? `，令牌有效期约 ${Math.max(1, Math.round(payload.expiresIn / 60))} 分钟`
     : '';
   return {
     ok: true,
     errorCode: null,
-    message: `登录成功${targetUser ? ` · ${targetUser}` : ''}${expiresHint}${warning}`,
+    message: `登录成功${targetUser ? ` · ${targetUser}` : ''}${scoreHint}${expiresHint}${warning}`,
     httpStatus: status,
     targetUser,
+    redeemableScore,
+    balanceCredits,
     tokenExpiresIn: payload.expiresIn,
   };
 }

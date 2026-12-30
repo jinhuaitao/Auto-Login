@@ -17,6 +17,7 @@ import {
   fmtDateTime,
   fmtDuration,
   fmtPast,
+  formatScore,
 } from '../utils.js';
 import {
   EmptyState,
@@ -479,6 +480,14 @@ function FragmentRow({ log, expanded, onToggle }) {
                 <div>
                   <dt>HTTP 状态</dt>
                   <dd className="mono">{log.httpStatus ?? '—'}</dd>
+                </div>
+                <div>
+                  <dt>可兑换贡献值</dt>
+                  <dd>{formatScore(log.redeemableScore)}</dd>
+                </div>
+                <div>
+                  <dt>可用 Credits</dt>
+                  <dd>{formatScore(log.balanceCredits)}</dd>
                 </div>
                 <div>
                   <dt>触发方式</dt>

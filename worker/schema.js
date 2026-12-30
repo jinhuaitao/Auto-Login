@@ -33,6 +33,8 @@ export const SCHEMA_STATEMENTS = [
     last_status TEXT,
     last_message TEXT,
     last_duration_ms INTEGER,
+    last_redeemable_score REAL,
+    last_balance_credits REAL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
@@ -49,7 +51,9 @@ export const SCHEMA_STATEMENTS = [
     duration_ms INTEGER NOT NULL,
     started_at INTEGER NOT NULL,
     finished_at INTEGER NOT NULL,
-    target_user TEXT
+    target_user TEXT,
+    redeemable_score REAL,
+    balance_credits REAL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_logs_started ON login_logs(started_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_logs_account ON login_logs(account_id, started_at DESC)`,
@@ -77,11 +81,49 @@ export const SCHEMA_STATEMENTS = [
 
 const ready = new WeakMap();
 
+// Columns added after the first release. Existing databases are upgraded in
+// place on the first request after deployment; fresh databases already have
+// them from CREATE TABLE and the ALTER is skipped.
+const COLUMN_MIGRATIONS = {
+  accounts: [
+    ['last_redeemable_score', 'REAL'],
+    ['last_balance_credits', 'REAL'],
+  ],
+  login_logs: [
+    ['redeemable_score', 'REAL'],
+    ['balance_credits', 'REAL'],
+  ],
+};
+
+async function ensureColumns(env) {
+  for (const [table, columns] of Object.entries(COLUMN_MIGRATIONS)) {
+    const { results } = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+    const existing = new Set((results || []).map((row) => row.name));
+    for (const [column, type] of columns) {
+      if (existing.has(column)) continue;
+      try {
+        await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`).run();
+      } catch (err) {
+        // Another isolate may have added the column concurrently.
+        if (!/duplicate column/i.test(String(err?.message || ''))) throw err;
+      }
+    }
+  }
+}
+
 export async function ensureSchema(env) {
   if (!env.DB) throw new Error('D1 binding "DB" is not configured');
   let pending = ready.get(env.DB);
   if (!pending) {
-    pending = env.DB.batch(SCHEMA_STATEMENTS.map((sql) => env.DB.prepare(sql))).catch((err) => {
+    pending = (async () => {
+      await env.DB.batch(SCHEMA_STATEMENTS.map((sql) => env.DB.prepare(sql)));
+      await ensureColumns(env);
+      // The target login is email-based and case-sensitive: it stores the
+      // account in lowercase, so normalize existing rows once on startup.
+      await env.DB.prepare(
+        'UPDATE accounts SET account = lower(account) WHERE account != lower(account)',
+      ).run();
+    })().catch((err) => {
       ready.delete(env.DB);
       throw err;
     });

@@ -32,6 +32,8 @@ export function serializeLog(row) {
     startedAt: row.started_at,
     finishedAt: row.finished_at,
     targetUser: row.target_user,
+    redeemableScore: row.redeemable_score ?? null,
+    balanceCredits: row.balance_credits ?? null,
   };
 }
 
@@ -49,12 +51,14 @@ async function recordLoginResult(env, accountRow, triggerType, result, startedAt
   const errorCode = result.ok ? null : result.errorCode || 'LOGIN_FAILED';
   const httpStatus = Number.isInteger(result.httpStatus) ? result.httpStatus : null;
   const targetUser = result.targetUser ? sanitizeText(result.targetUser, 80) : null;
+  const redeemableScore = Number.isFinite(result.redeemableScore) ? result.redeemableScore : null;
+  const balanceCredits = Number.isFinite(result.balanceCredits) ? result.balanceCredits : null;
 
   const insert = await env.DB.prepare(
     `INSERT INTO login_logs
       (account_id, account, trigger_type, status, message, error_code, http_status, duration_ms,
-       started_at, finished_at, target_user)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       started_at, finished_at, target_user, redeemable_score, balance_credits)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(
       accountRow.id,
@@ -68,12 +72,15 @@ async function recordLoginResult(env, accountRow, triggerType, result, startedAt
       startedAt,
       finishedAt,
       targetUser,
+      redeemableScore,
+      balanceCredits,
     )
     .run();
 
   await env.DB.prepare(
     `UPDATE accounts SET
-       last_run_at = ?, last_status = ?, last_message = ?, last_duration_ms = ?, updated_at = ?
+       last_run_at = ?, last_status = ?, last_message = ?, last_duration_ms = ?,
+       last_redeemable_score = ?, last_balance_credits = ?, updated_at = ?
      WHERE id = ?`,
   )
     .bind(
@@ -81,6 +88,8 @@ async function recordLoginResult(env, accountRow, triggerType, result, startedAt
       result.ok ? 'success' : 'failed',
       message,
       durationMs,
+      redeemableScore,
+      balanceCredits,
       finishedAt,
       accountRow.id,
     )
@@ -99,6 +108,8 @@ async function recordLoginResult(env, accountRow, triggerType, result, startedAt
     startedAt,
     finishedAt,
     targetUser,
+    redeemableScore,
+    balanceCredits,
   };
 }
 
@@ -526,6 +537,8 @@ export async function exportLogsCsv(env, params = {}) {
     'HTTP状态',
     '耗时(ms)',
     '结果信息',
+    '可兑换贡献值',
+    '可用Credits',
     '目标用户',
     '错误码',
   ];
@@ -540,6 +553,8 @@ export async function exportLogsCsv(env, params = {}) {
         row.http_status ?? '',
         row.duration_ms,
         row.message,
+        row.redeemable_score ?? '',
+        row.balance_credits ?? '',
         row.target_user || '',
         row.error_code || '',
       ]

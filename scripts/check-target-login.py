@@ -113,6 +113,19 @@ def main():
                 print(f"  userinfo: HTTP {info_status}，目标用户={nickname}")
             else:
                 print(f"  userinfo: HTTP {info_status}")
+            credits_status, credits_text = get_json(
+                f"{BASE}/api/v1/users/me/credits",
+                {**headers, "Authorization": f"Bearer {token}"},
+            )
+            credits_body = parse_json(credits_text) or {}
+            credits = credits_body.get("data") if isinstance(credits_body.get("data"), dict) else {}
+            if credits_status == 200 and isinstance(credits, dict):
+                print(
+                    f"  credits: HTTP {credits_status}，可兑换贡献值={credits.get('redeemable_score', '-')}，"
+                    f"可用 Credits={credits.get('balance_credits', '-')}"
+                )
+            else:
+                print(f"  credits: HTTP {credits_status}")
         else:
             print(f"  结果: 被拒绝  code={error.get('code') or '-'}  message={error.get('message') or text[:160]}")
         print()

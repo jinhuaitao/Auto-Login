@@ -22,6 +22,8 @@ export function serializeAccount(row) {
     lastStatus: row.last_status,
     lastMessage: row.last_message,
     lastDurationMs: row.last_duration_ms,
+    lastRedeemableScore: row.last_redeemable_score ?? null,
+    lastBalanceCredits: row.last_balance_credits ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -35,7 +37,9 @@ export function validateAccount(value) {
   if (/[\s\u0000-\u001f\u007f]/.test(account)) {
     throw new HttpError(400, 'invalid_account', '账号不能包含空格或控制字符');
   }
-  return account;
+  // The target login is email-based and case-sensitive; its canonical account
+  // is lowercase (e.g. StoneJ20@uww.edu must be submitted as stonej20@uww.edu).
+  return account.toLowerCase();
 }
 
 export function validateAccountPassword(value) {

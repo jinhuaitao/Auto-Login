@@ -114,6 +114,21 @@ function makeTarget(overrides = {}) {
         ? overrides.userinfo(url, init)
         : jsonResponse({ data: { id: 1, nickname: 'Alice', email: 'alice@example.com' } });
     }
+    if (String(url).endsWith('/api/v1/users/me/credits')) {
+      return overrides.credits
+        ? overrides.credits(url, init)
+        : jsonResponse({
+            data: {
+              lifetime_score: 28,
+              redeemable_score: 8,
+              balance_credits: 264.0,
+              redeem_min: 10,
+              redeem_max: 5000,
+              daily_redeemed_score: 0,
+              daily_redeem_remaining: 5000,
+            },
+          });
+    }
     return jsonResponse({ error: { message: 'not found' } }, 404);
   };
   return { calls, fetchImpl };
@@ -451,6 +466,12 @@ describe('凭据加密与账号管理', () => {
     assert.equal(created.scheduleType, 'interval');
     assert.equal(created.intervalValue, 6);
     assert.ok(created.nextRunAt > nowBefore + 5 * 3600_000);
+    assert.equal(created.lastRedeemableScore, null);
+    assert.equal(created.lastBalanceCredits, null);
+
+    const logColumns = await testEnv.DB.prepare('PRAGMA table_info(login_logs)').all();
+    assert.ok(logColumns.results.some((col) => col.name === 'redeemable_score'));
+    assert.ok(logColumns.results.some((col) => col.name === 'balance_credits'));
 
     const row = await testEnv.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(created.id).first();
     assert.ok(row.password_enc.startsWith('v1.'));
@@ -558,6 +579,11 @@ describe('凭据加密与账号管理', () => {
     assert.equal(res.res.status, 200);
     res = await c.req(`/api/accounts/${created.id}`, { method: 'DELETE' });
     assert.equal(res.res.status, 404);
+
+    // Emails are normalized to lowercase because the target login is case-sensitive.
+    res = await createAccount(c, 'Upper.Case@Example.COM', 'pw');
+    assert.equal(res.res.status, 201);
+    assert.equal(res.data.account.account, 'upper.case@example.com');
   });
 
   it('未配置加密密钥时拒绝保存凭据', async () => {
@@ -726,9 +752,13 @@ describe('目标站点登录客户端', () => {
     assert.equal(result.ok, true);
     assert.equal(result.httpStatus, 200);
     assert.equal(result.targetUser, 'Alice');
+    assert.equal(result.redeemableScore, 8);
+    assert.equal(result.balanceCredits, 264);
     assert.match(result.message, /登录成功/);
+    assert.match(result.message, /可兑换贡献值 8/);
+    assert.match(result.message, /可用 Credits 264/);
     assert.ok(!result.message.includes('secret-access-token'));
-    assert.equal(target.calls.length, 2);
+    assert.equal(target.calls.length, 3);
     assert.equal(target.calls[0].url, 'https://platform.agentscope.io/api/v1/auth/login');
     assert.equal(target.calls[0].init.method, 'POST');
     assert.deepEqual(JSON.parse(target.calls[0].init.body), {
@@ -737,6 +767,8 @@ describe('目标站点登录客户端', () => {
     });
     assert.equal(target.calls[1].url, 'https://platform.agentscope.io/api/v1/auth/userinfo');
     assert.equal(target.calls[1].init.headers.Authorization, 'Bearer secret-access-token');
+    assert.equal(target.calls[2].url, 'https://platform.agentscope.io/api/v1/users/me/credits');
+    assert.equal(target.calls[2].init.headers.Authorization, 'Bearer secret-access-token');
     assert.match(target.calls[0].init.headers['User-Agent'], /^Mozilla\/5\.0 /);
     assert.equal(target.calls[0].init.headers.Referer, 'https://platform.agentscope.io/login');
     assert.match(target.calls[0].init.headers.Accept, /text\/plain/);
@@ -821,6 +853,30 @@ describe('目标站点登录客户端', () => {
     });
     assert.equal(warning.ok, true);
     assert.match(warning.message, /会话校验返回 HTTP 500/);
+
+    const creditsFail = await targetMod.performLogin({
+      env: testEnv,
+      account: 'user@example.com',
+      password: 'pw',
+      fetchImpl: makeTarget({ credits: () => new Response('oops', { status: 500 }) }).fetchImpl,
+    });
+    assert.equal(creditsFail.ok, true, 'credits failure must not fail the login');
+    assert.equal(creditsFail.redeemableScore, null);
+    assert.equal(creditsFail.balanceCredits, null);
+    assert.match(creditsFail.message, /登录成功/);
+    assert.match(creditsFail.message, /贡献值接口返回 HTTP 500/);
+
+    const creditsBad = await targetMod.performLogin({
+      env: testEnv,
+      account: 'user@example.com',
+      password: 'pw',
+      fetchImpl: makeTarget({
+        credits: () => jsonResponse({ data: { redeemable_score: 'not-a-number' } }),
+      }).fetchImpl,
+    });
+    assert.equal(creditsBad.ok, true);
+    assert.equal(creditsBad.redeemableScore, null);
+    assert.match(creditsBad.message, /贡献值数据解析失败/);
   });
 });
 
@@ -835,9 +891,14 @@ describe('手动执行、日志与总览', () => {
     assert.equal(ok.log.httpStatus, 200);
     assert.equal(ok.log.targetUser, 'Alice');
     assert.equal(ok.log.errorCode, null);
+    assert.equal(ok.log.redeemableScore, 8);
+    assert.equal(ok.log.balanceCredits, 264);
     assert.ok(ok.log.durationMs >= 0);
     assert.equal(ok.account.lastStatus, 'success');
+    assert.equal(ok.account.lastRedeemableScore, 8);
+    assert.equal(ok.account.lastBalanceCredits, 264);
     assert.match(ok.account.lastMessage, /登录成功/);
+    assert.match(ok.account.lastMessage, /可兑换贡献值 8/);
     assert.ok(ok.account.lastRunAt > 0);
     assert.equal(ok.account.nextRunAt, created.nextRunAt, 'manual run must not move schedule');
 
@@ -847,7 +908,10 @@ describe('手动执行、日志与总览', () => {
     });
     assert.equal(failed.log.status, 'failed');
     assert.equal(failed.log.errorCode, 'INVALID_CREDENTIALS');
+    assert.equal(failed.log.redeemableScore, null);
     assert.equal(failed.account.lastStatus, 'failed');
+    assert.equal(failed.account.lastRedeemableScore, null);
+    assert.equal(failed.account.lastBalanceCredits, null);
 
     const rawLogs = await testEnv.DB.prepare('SELECT * FROM login_logs ORDER BY id').all();
     assert.equal(rawLogs.results.length, 2);
@@ -861,6 +925,8 @@ describe('手动执行、日志与总览', () => {
     res = await c.req('/api/logs?status=success&triggerType=manual&search=alice');
     assert.equal(res.data.total, 1);
     assert.equal(res.data.items[0].status, 'success');
+    assert.equal(res.data.items[0].redeemableScore, 8);
+    assert.equal(res.data.items[0].balanceCredits, 264);
 
     res = await c.req('/api/logs?page=1&pageSize=1');
     assert.equal(res.data.items.length, 1);
@@ -894,9 +960,17 @@ describe('手动执行、日志与总览', () => {
        VALUES (NULL, ?, 'manual', 'failed', ?, 'INVALID_CREDENTIALS', 401, 123, ?, ?, ?)`,
     );
     await insert.bind('=evil@example.com', '=HYPERLINK("http://x","click")', now, now + 123, 'Bob').run();
+    await testEnv.DB.prepare(
+      `INSERT INTO login_logs
+        (account_id, account, trigger_type, status, message, http_status, duration_ms, started_at, finished_at,
+         target_user, redeemable_score, balance_credits)
+       VALUES (NULL, 'ok@example.com', 'manual', 'success', '登录成功', 200, 88, ?, ?, 'Alice', 8, 264)`,
+    )
+      .bind(now + 1, now + 89)
+      .run();
 
     const rawRes = await worker.default.fetch(
-      new Request(`${ORIGIN}/api/logs/export?status=failed`, { headers: { Cookie: c.cookie } }),
+      new Request(`${ORIGIN}/api/logs/export`, { headers: { Cookie: c.cookie } }),
       testEnv,
     );
     assert.equal(rawRes.status, 200);
@@ -907,8 +981,10 @@ describe('手动执行、日志与总览', () => {
     const csv = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
     assert.ok(csv.startsWith('\uFEFF'));
     assert.match(csv, /时间（UTC\+8）/);
+    assert.match(csv, /"可兑换贡献值","可用Credits"/);
     assert.match(csv, /"'=evil@example\.com"/);
     assert.match(csv, /"'=HYPERLINK\(""http:\/\/x"",""click""\)"/);
+    assert.match(csv, /"ok@example\.com","手动执行","成功","200","88","登录成功","8","264","Alice"/);
   });
 });
 
@@ -945,7 +1021,7 @@ describe('定时调度器', () => {
     assert.equal(summary.succeeded, 1);
     assert.equal(summary.failed, 0);
     assert.equal(summary.errors.length, 0);
-    assert.equal(target.calls.length, 2);
+    assert.equal(target.calls.length, 3);
 
     const rowA = await testEnv.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(a.id).first();
     const rowB = await testEnv.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(b.id).first();
@@ -998,7 +1074,7 @@ describe('定时调度器', () => {
     const summaries = [one, two];
     assert.equal(summaries.filter((s) => s.locked).length, 1);
     assert.equal(summaries.filter((s) => !s.locked && s.executed === 1).length, 1);
-    assert.equal(target.calls.length, 2, 'only one login should be performed');
+    assert.equal(target.calls.length, 3, 'only one login should be performed');
 
     // An active lock blocks ticks.
     const future = Date.now() + 60_000;
@@ -1212,7 +1288,7 @@ describe('定时调度器', () => {
     const { instance, doState } = makeSchedulerDo(target.fetchImpl);
     await instance.alarm();
 
-    assert.equal(target.calls.length, 2);
+    assert.equal(target.calls.length, 3);
     const dueRow = await testEnv.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(due.id).first();
     const laterRow = await testEnv.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(later.id).first();
     assert.equal(dueRow.next_run_at, dueAt + 5 * 60_000, 'interval cadence preserved');
@@ -1294,7 +1370,7 @@ describe('定时调度器', () => {
     assert.equal(summary.executed, 27);
     assert.equal(summary.succeeded, 27);
     assert.equal(summary.failed, 0);
-    assert.equal(target.calls.length, 54);
+    assert.equal(target.calls.length, 81);
 
     const logs = await testEnv.DB.prepare('SELECT COUNT(*) AS n FROM login_logs').first();
     assert.equal(logs.n, 27);

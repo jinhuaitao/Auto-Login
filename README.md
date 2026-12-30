@@ -16,8 +16,8 @@
 
 - **账号管理**：添加、编辑、删除、启用/停用、搜索与筛选；批量导入（每行 `账号----密码`，也支持 Tab / 英文逗号分隔，支持读取 TXT / CSV 文件）。
 - **独立调度**：每个账号可单独选择 Cron 表达式（5 字段）或固定间隔（分钟 / 小时 / 天），支持 IANA 时区（默认 `Asia/Shanghai`），保存前可预览未来 5 次执行时间。
-- **自动登录**：由 Durable Object Alarm 在最早到期的账号时间点自动唤醒，原子认领后调用目标站点登录接口，并用返回的访问令牌调用用户信息接口校验会话。**不使用 Cloudflare 原生 Cron Trigger**。
-- **执行日志**：记录触发方式（定时 / 手动）、状态、HTTP 状态码、耗时、结果信息、错误码、目标用户；支持按账号、状态、触发方式、时间范围、关键词筛选，分页与 CSV 导出。
+- **自动登录**：由 Durable Object Alarm 在最早到期的账号时间点自动唤醒，原子认领后调用目标站点登录接口，并用返回的访问令牌调用用户信息接口校验会话；随后读取 `/api/v1/users/me/credits`，把**可兑换贡献值**（`redeemable_score`）和可用 Credits 写入日志与账号状态。**不使用 Cloudflare 原生 Cron Trigger**。
+- **执行日志**：记录触发方式（定时 / 手动）、状态、HTTP 状态码、耗时、结果信息、错误码、目标用户、可兑换贡献值、可用 Credits；支持按账号、状态、触发方式、时间范围、关键词筛选，分页与 CSV 导出。
 - **总览仪表盘**：账号数量、今日成功/失败、近 7 天成功率与趋势图、即将执行列表、最近执行、下次 Alarm 唤醒时间与上次执行状态。
 - **安全**：账号密码使用 AES-256-GCM 加密后存入 D1，接口永不回显；管理员密码 PBKDF2-SHA256 加盐哈希；随机会话 Cookie（HttpOnly / SameSite=Lax / HTTPS 下 Secure）；登录失败限流；同源校验；CSP 等安全响应头。
 
@@ -123,9 +123,10 @@ npm run deploy
 
 实现前已对目标站点实际探测（2026-12-30）：
 
-1. `POST https://platform.agentscope.io/api/v1/auth/login`，JSON 请求体 `{ "account": "<账号>", "password": "<密码>" }`。
+1. `POST https://platform.agentscope.io/api/v1/auth/login`，JSON 请求体 `{ "account": "<账号>", "password": "<密码>" }`。**账号为小写邮箱且区分大小写**；本项目保存时统一转为小写，已有大写账号会在首次请求时自动转为小写。
 2. 成功响应中的 `data.accessToken` 用于 `GET /api/v1/auth/userinfo`（`Authorization: Bearer <token>`）校验会话，并读取昵称/用户名。
-3. 目标站点当前登录流程没有验证码字段；若账号或密码错误返回 `401`，响应形如 `{"error":{"code":"ASP.AUTH.UNAUTHORIZED","message":"invalid credentials",...}}`。
+3. 使用同一令牌调用 `GET /api/v1/users/me/credits`，读取 `data.redeemable_score`（可兑换贡献值）与 `data.balance_credits`（可用 Credits）；成功消息会显示为「登录成功 · 用户名 · 可兑换贡献值 8（可用 Credits 264）」。
+4. 目标站点当前登录流程没有验证码字段；若账号或密码错误返回 `401`，响应形如 `{"error":{"code":"ASP.AUTH.UNAUTHORIZED","message":"invalid credentials",...}}`，失败日志会附带目标错误码与 `request_id`。
 
 本项目的错误映射：
 
@@ -133,6 +134,7 @@ npm run deploy
 | --- | --- | --- |
 | 登录成功且会话校验通过 | 成功 | — |
 | 登录成功但用户信息接口 5xx / 网络异常 | 成功（消息带警告） | — |
+| 登录成功但贡献值接口异常 / 解析失败 | 成功（消息带警告，贡献值为空） | — |
 | 账号或密码错误（401） | 失败 | `INVALID_CREDENTIALS` |
 | 账号被禁止 / 需要额外验证（403） | 失败 | `FORBIDDEN` |
 | 目标站点限流（429） | 失败 | `RATE_LIMITED` |
@@ -165,6 +167,8 @@ npm run deploy
 
 4. 重新部署后，失败日志会附带目标站点的错误码与 `request_id`，便于进一步定位。
 
+> 注意：目标站点登录账号区分大小写，请始终使用全小写邮箱。现在保存账号时会自动转为小写，部署后首次请求也会把已有大写账号迁移为小写。
+
 ## 调度机制
 
 - **调度核心**：全局唯一的 `Scheduler` Durable Object（实例名 `global`）持有 Alarm，**完全不使用 Cloudflare Cron Trigger**，也没有 `scheduled()` 处理器。
@@ -195,7 +199,7 @@ user3@example.com	pass3
 user4@example.com,pass4
 ```
 
-- 账号去首尾空白，长度 2–128，不能包含空白字符；密码长度 1–512，不能包含换行。
+- 账号去首尾空白，长度 2–128，不能包含空白字符，并统一转为小写；密码长度 1–512，不能包含换行。
 - 账号按小写去重；重复账号、格式错误行会跳过并在导入结果中列出行号与原因，不会覆盖已有账号密码。
 - 所有账号先使用同一套调度计划导入，之后可在账号列表中逐个修改。
 

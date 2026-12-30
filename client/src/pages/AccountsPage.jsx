@@ -16,6 +16,7 @@ import {
   fmtDateTime,
   fmtFuture,
   fmtPast,
+  formatScore,
   scheduleMain,
   scheduleSummary,
 } from '../utils.js';
@@ -134,7 +135,11 @@ export default function AccountsPage({ refreshKey, notify, confirm, navigate }) 
       setAccounts((prev) => prev.map((item) => (item.id === data.account.id ? data.account : item)));
       setDrawerRefresh((k) => k + 1);
       if (data.log.status === 'success') {
-        notify('success', `${account.account} 登录成功 · 耗时 ${data.log.durationMs} ms`);
+        const scoreText =
+          data.log.redeemableScore !== null && data.log.redeemableScore !== undefined
+            ? `可兑换贡献值 ${formatScore(data.log.redeemableScore)}`
+            : '贡献值未返回';
+        notify('success', `${account.account} 登录成功 · ${scoreText} · 耗时 ${data.log.durationMs} ms`);
       } else {
         notify('error', `${account.account} 登录失败：${data.log.message}`);
       }

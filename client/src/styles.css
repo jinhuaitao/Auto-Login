@@ -3518,6 +3518,67 @@ code {
   line-height: 1.65;
 }
 
+.credits-card {
+  background: linear-gradient(135deg, #f3f8ff, #f8fbff);
+  border-color: #dce8fb;
+}
+
+.credits-main {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.credits-main > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.credits-main span {
+  color: #52627a;
+  font-size: 11.5px;
+}
+
+.credits-main strong {
+  color: var(--primary-strong);
+  font-size: 28px;
+  line-height: 1.1;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.credits-side {
+  text-align: right;
+  padding-left: 16px;
+  border-left: 1px solid #dce8fb;
+}
+
+.credits-main .credits-side strong {
+  color: #0f766e;
+  font-size: 18px;
+  letter-spacing: -0.02em;
+}
+
+.credits-note {
+  margin: 11px 0 0;
+  padding-top: 9px;
+  border-top: 1px solid #e1ebfa;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.credits-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
 .mini-log-list {
   list-style: none;
   margin: 0;
