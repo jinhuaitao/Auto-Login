@@ -737,6 +737,9 @@ describe('目标站点登录客户端', () => {
     });
     assert.equal(target.calls[1].url, 'https://platform.agentscope.io/api/v1/auth/userinfo');
     assert.equal(target.calls[1].init.headers.Authorization, 'Bearer secret-access-token');
+    assert.match(target.calls[0].init.headers['User-Agent'], /^Mozilla\/5\.0 /);
+    assert.equal(target.calls[0].init.headers.Referer, 'https://platform.agentscope.io/login');
+    assert.match(target.calls[0].init.headers.Accept, /text\/plain/);
   });
 
   it('正确映射 401、429、5xx、异常响应与网络错误', async () => {
@@ -745,10 +748,17 @@ describe('目标站点登录客户端', () => {
         name: 'invalid credentials',
         target: makeTarget({
           login: () =>
-            jsonResponse({ error: { code: 'ASP.AUTH.UNAUTHORIZED', message: 'invalid credentials' } }, 401),
+            jsonResponse(
+              {
+                error: { code: 'ASP.AUTH.UNAUTHORIZED', message: 'invalid credentials' },
+                request_id: 'req-test-401',
+              },
+              401,
+            ),
         }),
         errorCode: 'INVALID_CREDENTIALS',
         httpStatus: 401,
+        messageIncludes: ['ASP.AUTH.UNAUTHORIZED', 'req-test-401'],
       },
       {
         name: 'rate limited',
@@ -798,6 +808,9 @@ describe('目标站点登录客户端', () => {
       assert.equal(result.errorCode, item.errorCode, item.name);
       assert.equal(result.httpStatus, item.httpStatus, item.name);
       assert.ok(result.message.length > 0, item.name);
+      for (const text of item.messageIncludes || []) {
+        assert.ok(result.message.includes(text), `${item.name}: message should include ${text}`);
+      }
     }
 
     const warning = await targetMod.performLogin({

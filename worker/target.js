@@ -3,6 +3,10 @@ import { sanitizeText } from './http.js';
 export const DEFAULT_TARGET_BASE_URL = 'https://platform.agentscope.io';
 const LOGIN_TIMEOUT_MS = 15_000;
 const USERINFO_TIMEOUT_MS = 10_000;
+// Use the same browser-style headers as the official web client. Some WAF /
+// risk-control rules reject non-browser User-Agents with a generic 401.
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
 
 export function resolveTargetBaseUrl(env) {
   const raw = String(env?.TARGET_BASE_URL || DEFAULT_TARGET_BASE_URL).trim();
@@ -73,13 +77,31 @@ function extractErrorMessage(body) {
   return '';
 }
 
+function extractErrorInfo(body) {
+  const err = body && typeof body === 'object' ? body.error : null;
+  const code =
+    err && typeof err === 'object' && err.code ? sanitizeText(String(err.code), 80) : '';
+  const requestId =
+    body && typeof body === 'object' && body.request_id
+      ? sanitizeText(String(body.request_id), 80)
+      : '';
+  return { code, requestId };
+}
+
+function errorTrace(info) {
+  const parts = [];
+  if (info.code) parts.push(info.code);
+  if (info.requestId) parts.push(`request_id ${info.requestId}`);
+  return parts.length ? `（${parts.join(' · ')}）` : '';
+}
+
 function baseHeaders(baseUrl) {
   return {
-    Accept: 'application/json',
+    Accept: 'application/json, text/plain, */*',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     Origin: baseUrl,
-    Referer: `${baseUrl}/`,
-    'User-Agent': 'AgentScopeAutoLogin/1.0 (Cloudflare Workers)',
+    Referer: `${baseUrl}/login`,
+    'User-Agent': BROWSER_USER_AGENT,
   };
 }
 
@@ -129,23 +151,24 @@ export async function performLogin({ env, account, password, fetchImpl = fetch }
 
   if (!loginRes.ok) {
     const detail = extractErrorMessage(loginBody);
+    const trace = errorTrace(extractErrorInfo(loginBody));
     let errorCode = 'LOGIN_FAILED';
-    let message = `登录失败（HTTP ${status}）${detail ? `：${detail}` : ''}`;
+    let message = `登录失败（HTTP ${status}）${detail ? `：${detail}` : ''}${trace}`;
     if (status === 401) {
       errorCode = 'INVALID_CREDENTIALS';
-      message = '账号或密码错误，目标站点拒绝了本次登录';
+      message = `账号或密码错误，目标站点拒绝了本次登录${trace}`;
     } else if (status === 403) {
       errorCode = 'FORBIDDEN';
-      message = `账号被禁止登录或需要额外验证${detail ? `：${detail}` : ''}`;
+      message = `账号被禁止登录或需要额外验证${detail ? `：${detail}` : ''}${trace}`;
     } else if (status === 429) {
       errorCode = 'RATE_LIMITED';
-      message = '目标站点限流（HTTP 429），请降低登录频率后重试';
+      message = `目标站点限流（HTTP 429），请降低登录频率后重试${trace}`;
     } else if (status >= 500) {
       errorCode = 'TARGET_ERROR';
-      message = `目标站点服务异常（HTTP ${status}），请稍后重试`;
+      message = `目标站点服务异常（HTTP ${status}），请稍后重试${trace}`;
     } else if (status >= 300 && status < 400) {
       errorCode = 'UNEXPECTED_REDIRECT';
-      message = `目标站点返回了意外重定向（HTTP ${status}）`;
+      message = `目标站点返回了意外重定向（HTTP ${status}）${trace}`;
     }
     return { ok: false, errorCode, message, httpStatus: status, targetUser: '' };
   }
@@ -155,7 +178,7 @@ export async function performLogin({ env, account, password, fetchImpl = fetch }
     return {
       ok: false,
       errorCode: 'UNEXPECTED_RESPONSE',
-      message: '目标站点返回了无法识别的登录响应（未包含会话令牌）',
+      message: `目标站点返回了无法识别的登录响应（未包含会话令牌）${errorTrace(extractErrorInfo(loginBody))}`,
       httpStatus: status,
       targetUser: '',
     };
