@@ -9,6 +9,7 @@ export default defineConfig({
     outDir: '../dist/client',
     emptyOutDir: true,
     sourcemap: false,
+    chunkSizeWarningLimit: 700,
   },
   server: {
     port: 5173,

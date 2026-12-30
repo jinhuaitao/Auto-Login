@@ -1,0 +1,239 @@
+# AgentScope 登录调度台
+
+部署在 **Cloudflare Workers** 上的管理网站，用于按计划自动登录 [AgentScope Platform](https://platform.agentscope.io)。支持批量添加账号、为每个账号单独配置 Cron 表达式或固定间隔、自动执行登录、记录每次执行结果，并提供完整的中文管理界面。
+
+> 自动登录严格走目标站点的正常登录接口，不绕过验证码、二次验证或其他访问控制。请确保你拥有所管理账号的合法使用权，并遵守目标站点的服务条款。
+
+## 功能
+
+- **账号管理**：添加、编辑、删除、启用/停用、搜索与筛选；批量导入（每行 `账号----密码`，也支持 Tab / 英文逗号分隔，支持读取 TXT / CSV 文件）。
+- **独立调度**：每个账号可单独选择 Cron 表达式（5 字段）或固定间隔（分钟 / 小时 / 天），支持 IANA 时区（默认 `Asia/Shanghai`），保存前可预览未来 5 次执行时间。
+- **自动登录**：Worker Cron Trigger 每分钟检查一次到期账号，原子认领后调用目标站点登录接口，并用返回的访问令牌调用用户信息接口校验会话。
+- **执行日志**：记录触发方式（定时 / 手动）、状态、HTTP 状态码、耗时、结果信息、错误码、目标用户；支持按账号、状态、触发方式、时间范围、关键词筛选，分页与 CSV 导出。
+- **总览仪表盘**：账号数量、今日成功/失败、近 7 天成功率与趋势图、即将执行列表、最近执行、调度器心跳。
+- **安全**：账号密码使用 AES-256-GCM 加密后存入 D1，接口永不回显；管理员密码 PBKDF2-SHA256 加盐哈希；随机会话 Cookie（HttpOnly / SameSite=Lax / HTTPS 下 Secure）；登录失败限流；同源校验；CSP 等安全响应头。
+
+## 技术栈与结构
+
+- **运行时**：Cloudflare Workers + D1 + Workers Static Assets + Cron Triggers
+- **后端**：原生 ESM JavaScript（`worker/`），`cron-parser` 负责按时区计算 Cron
+- **前端**：React 19 + Vite 7（`client/`），无外部字体 / CDN 依赖
+- **测试**：`node:test` + Wrangler 本地 D1（21 个后端用例）、Playwright Core + 本机 Chrome（浏览器端到端）
+
+```text
+.
+├── worker/
+│   ├── index.js       # Worker 入口：API 路由、scheduled 处理器
+│   ├── schema.js      # D1 表结构（首次请求时自动初始化）
+│   ├── auth.js        # 管理员初始化/登录/会话/限流/改密
+│   ├── crypto.js      # PBKDF2 口令哈希、AES-256-GCM 凭据加解密
+│   ├── accounts.js    # 账号 CRUD、批量解析与导入
+│   ├── schedule.js    # Cron / 固定间隔校验、下一次执行时间计算
+│   ├── target.js      # AgentScope Platform 登录客户端
+│   ├── service.js     # 手动执行、定时调度、日志、总览、CSV 导出
+│   └── http.js        # JSON 响应、错误、Cookie、同源校验
+├── client/            # React 管理界面
+├── tests/
+│   ├── worker.test.cjs
+│   └── e2e.cjs
+├── wrangler.jsonc     # Worker、D1 自动绑定、静态资源、每分钟 Cron
+├── vite.config.js
+├── .dev.vars.example
+└── package.json
+```
+
+## 本地开发
+
+要求：Node.js ≥ 22.12（或 20.19+）、npm、`openssl`。
+
+```bash
+npm install
+
+# 生成本地凭据加密密钥
+cp .dev.vars.example .dev.vars
+# 编辑 .dev.vars，把 CREDENTIALS_KEY 换成：
+openssl rand -base64 32
+
+# 构建前端并启动本地 Worker（http://127.0.0.1:8787）
+npm run dev
+```
+
+首次打开页面会进入「创建管理员账号」，创建后即可使用。本地 D1 数据保存在 `.wrangler/state/`。
+
+> 本地 `wrangler dev` **不会自动触发 Cron**。可在总览页点击「立即检查到期任务」，或执行：
+>
+> ```bash
+> curl http://127.0.0.1:8787/cdn-cgi/local/scheduled
+> ```
+>
+> 线上部署后由 Cloudflare Cron Trigger 每分钟自动调用 `scheduled` 处理器。
+
+常用命令：
+
+| 命令 | 说明 |
+| --- | --- |
+| `npm run dev` | 构建前端并启动 `wrangler dev`（8787 端口） |
+| `npm run build` | 仅构建前端到 `dist/client` |
+| `npm run check` | 构建 + `wrangler deploy --dry-run`，校验产物与绑定 |
+| `npm run deploy` | 构建并部署到 Cloudflare Workers |
+| `npm test` | 运行后端测试（使用临时本地 D1，不污染开发数据） |
+
+## 部署到 Cloudflare Workers
+
+前置：已有 Cloudflare 账号，本机执行过 `npx wrangler login`（或设置 `CLOUDFLARE_API_TOKEN`）。
+
+```bash
+# 1. 登录
+npx wrangler login
+
+# 2. 配置凭据加密密钥（Worker Secret，只保存在 Cloudflare 服务端）
+openssl rand -base64 32 | npx wrangler secret put CREDENTIALS_KEY
+
+# 3. 构建并部署
+npm run deploy
+```
+
+部署说明：
+
+1. `wrangler.jsonc` 中的 D1 绑定故意**不写 `database_id`**，首次 `wrangler deploy` 会自动创建并绑定名为 `agentscope-auto-login` 前缀的 D1 数据库；Wrangler 会把生成的 ID 写回配置文件。
+2. 数据表在第一次 API 请求或 Cron 触发时通过 `CREATE TABLE IF NOT EXISTS` 自动创建，**无需单独执行迁移**。
+3. `triggers.crons` 已配置为 `["* * * * *"]`（每分钟），部署后自动生效；总览页的「调度器」卡片会显示心跳，用于确认 Cron 是否在运行。
+4. 部署完成后访问 Wrangler 输出的 `https://agentscope-auto-login.<你的子域>.workers.dev`，创建管理员即可。
+5. 如果通过 **Cloudflare Dashboard 连接 GitHub** 部署：资源同样会被自动创建，但 `database_id` 不会写回仓库。之后若改用本地 `wrangler deploy`，需要先把 Dashboard 中的 D1 ID 填回 `wrangler.jsonc`，否则会再创建一套空数据库。
+6. **`CREDENTIALS_KEY` 必须妥善保存且保持不变**。更换密钥后，已有账号的密文将无法解密；此时手动执行会记录「凭据解密失败」，需要编辑账号重新保存密码。
+
+### 环境变量
+
+| 名称 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `CREDENTIALS_KEY` | Secret | 无（必需） | 32 字节密钥，Base64 或 64 位 Hex；未配置时无法保存/解密账号密码，界面会提示 |
+| `TARGET_BASE_URL` | Var | `https://platform.agentscope.io` | 目标站点地址，仅允许 HTTPS |
+| `LOG_RETENTION_DAYS` | Var | `90` | 登录日志保留天数，`0` 表示不自动清理（每次调度 tick 清理过期日志） |
+
+修改 `vars` 可直接编辑 `wrangler.jsonc` 后重新部署；修改 `CREDENTIALS_KEY` 使用 `npx wrangler secret put CREDENTIALS_KEY`。
+
+## 目标站点登录流程
+
+实现前已对目标站点实际探测（2026-12-30）：
+
+1. `POST https://platform.agentscope.io/api/v1/auth/login`，JSON 请求体 `{ "account": "<账号>", "password": "<密码>" }`。
+2. 成功响应中的 `data.accessToken` 用于 `GET /api/v1/auth/userinfo`（`Authorization: Bearer <token>`）校验会话，并读取昵称/用户名。
+3. 目标站点当前登录流程没有验证码字段；若账号或密码错误返回 `401`，响应形如 `{"error":{"code":"ASP.AUTH.UNAUTHORIZED","message":"invalid credentials",...}}`。
+
+本项目的错误映射：
+
+| 场景 | 日志状态 | 错误码 |
+| --- | --- | --- |
+| 登录成功且会话校验通过 | 成功 | — |
+| 登录成功但用户信息接口 5xx / 网络异常 | 成功（消息带警告） | — |
+| 账号或密码错误（401） | 失败 | `INVALID_CREDENTIALS` |
+| 账号被禁止 / 需要额外验证（403） | 失败 | `FORBIDDEN` |
+| 目标站点限流（429） | 失败 | `RATE_LIMITED` |
+| 目标站点 5xx | 失败 | `TARGET_ERROR` |
+| 请求超时（登录 15s / 用户信息 10s） | 失败 | `TIMEOUT` |
+| 网络不可达 | 失败 | `NETWORK_ERROR` |
+| 返回无法识别的响应 | 失败 | `UNEXPECTED_RESPONSE` |
+| 返回令牌但会话校验 401/403 | 失败 | `SESSION_INVALID` |
+| 凭据解密失败 / 密钥缺失 | 失败 | `CREDENTIAL_DECRYPT_FAILED` / `ENCRYPTION_KEY_MISSING` |
+| 调度配置损坏 | 失败 | `SCHEDULE_ERROR` |
+
+> 如果目标站点后续引入验证码、双因素认证或 OAuth 限制，本项目不会绕过，相应登录会失败并在日志中记录原因。
+
+## 调度机制
+
+- **触发频率**：Cloudflare Cron Trigger `* * * * *`，每分钟执行一次 `scheduled()`。
+- **到期判断**：`accounts.next_run_at <= 当前时间` 且 `enabled = 1`。
+- **原子认领**：先用条件 `UPDATE ... WHERE id = ? AND enabled = 1 AND next_run_at = ?` 推进 `next_run_at`，更新成功才执行登录，避免并发重复执行。
+- **并发保护**：`scheduler_locks` 表实现 3 分钟租约的全局锁；同一时刻只有一个调度 tick 在工作，进程异常退出后锁会自动过期。
+- **每 tick 上限**：最多处理 25 个到期账号，内部并发 4；若同一分钟到期账号超过 25 个，剩余账号在后续分钟继续执行（日志时间会略晚于计划时间）。
+- **Cron 表达式**：标准 5 字段（分 时 日 月 周），按账号所选 IANA 时区计算；修改计划或重新启用时，从当前时间起计算下一次执行，不补跑过去的时间。
+- **固定间隔**：从计划时间点起保持节奏（例如每 5 分钟，到期后下一次为原定时间 + 5 分钟）；若服务中断导致错过多个周期，只从当前时间重新起算，不会集中补跑。
+- **手动执行**：不影响 `next_run_at`，不改变原有调度节奏；停用账号也可以手动执行测试。
+- **调度心跳**：每次 tick 更新 `scheduler_state`，总览页超过 150 秒没有心跳会显示「等待心跳」提示。
+
+## 批量导入格式
+
+每行一个账号，空行和以 `#` 开头的行会被忽略；单次最多 200 行。分隔符优先级：`----` → Tab → 英文逗号（或中文逗号）。
+
+```text
+# 推荐写法，密码里可以包含逗号
+user1@example.com----My,Pass----123
+user2@example.com----another-pass
+
+# 也支持 Tab 或逗号
+user3@example.com	pass3
+user4@example.com,pass4
+```
+
+- 账号去首尾空白，长度 2–128，不能包含空白字符；密码长度 1–512，不能包含换行。
+- 账号按小写去重；重复账号、格式错误行会跳过并在导入结果中列出行号与原因，不会覆盖已有账号密码。
+- 所有账号先使用同一套调度计划导入，之后可在账号列表中逐个修改。
+
+## API 概览
+
+所有 `/api/*` 响应均为 `Cache-Control: no-store`。除 `GET` 外的请求若带有 `Origin` 头，必须与当前站点同源。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/auth/status` | 初始化状态、登录状态、密钥配置状态 |
+| POST | `/api/auth/setup` | 首次创建管理员（仅未初始化时可用） |
+| POST | `/api/auth/login` | 管理员登录 |
+| POST | `/api/auth/logout` | 退出并吊销当前会话 |
+| GET | `/api/auth/me` | 当前管理员信息 |
+| POST | `/api/auth/password` | 修改管理员密码（吊销其他会话） |
+| GET | `/api/overview` | 总览统计、趋势、即将执行、最近日志、调度心跳 |
+| GET | `/api/accounts` | 账号列表（不含密码） |
+| POST | `/api/accounts` | 新增账号 |
+| POST | `/api/accounts/batch` | 批量导入 |
+| GET / PATCH / DELETE | `/api/accounts/:id` | 查询 / 修改 / 删除账号 |
+| POST | `/api/accounts/:id/run` | 立即执行一次登录 |
+| GET | `/api/accounts/:id/logs` | 指定账号最近日志 |
+| GET | `/api/logs` | 日志分页查询（`page`、`pageSize`、`accountId`、`status`、`triggerType`、`search`、`from`、`to`） |
+| GET | `/api/logs/export` | 按同样筛选条件导出 CSV（最多 5000 条） |
+| POST | `/api/schedules/preview` | 校验调度配置并预览未来 5 次执行时间 |
+| POST | `/api/tasks/run-due` | 立即执行一次到期检查（等价于手动触发一个调度 tick） |
+
+## 安全说明
+
+- **账号密码**：AES-256-GCM，随机 96 位 IV，带版本前缀与附加认证数据（AAD）；密文形如 `v1.<iv>.<ciphertext>`。密钥只保存在 Worker Secret 中，不落库。
+- **管理员密码**：PBKDF2-SHA256，100,000 次迭代，16 字节随机盐；使用恒定时间比较。
+- **会话**：32 字节随机令牌，D1 只保存其 SHA-256；Cookie 为 `asl_session`，`HttpOnly`、`SameSite=Lax`、HTTPS 下 `Secure`，有效期 7 天；登出或改密后立即失效。
+- **登录限流**：同一 IP + 用户名 15 分钟内失败 5 次后锁定 15 分钟（按哈希键存储，不保存明文 IP）。
+- **最小暴露**：接口不返回密码或密文；日志不记录访问令牌、刷新令牌或密码；错误信息经过长度截断与控制字符清理。
+- **响应头**：静态资源通过 `_headers` 设置 CSP、`X-Frame-Options: DENY`、`nosniff`、`Referrer-Policy`、`Permissions-Policy`；API 响应带 `no-store`。
+- **CSV**：UTF-8 BOM 便于 Excel 打开；单元格转义引号，并对以 `= + - @` 开头的内容加前缀 `'` 防止公式注入。
+
+### 已知边界
+
+- 账号密码必须可逆加密才能自动登录；因此 Cloudflare 账号与 `CREDENTIALS_KEY` 的安全性至关重要。
+- 仅支持单管理员，无多租户 / 角色权限。
+- 没有短信 / 邮箱二次验证或验证码处理能力。
+- 单次 Cron tick 最多处理 25 个到期账号，账号量很大且集中在同一分钟时会有延迟。
+- Cloudflare Workers 免费套餐的 CPU / 子请求限制请按实际账号规模评估；每个账号一次登录约产生 2 个外部子请求。
+
+## 测试
+
+```bash
+# 后端 21 个测试（本地 D1 + 假的目标站点 fetch，不访问外网）
+npm test
+
+# 构建 + Worker dry-run
+npm run check
+```
+
+浏览器端到端测试需要先启动本地服务、保持干净的本地数据库，并安装本机 Chrome：
+
+```bash
+npm run dev
+# 另开终端
+node tests/e2e.cjs
+```
+
+`tests/e2e.cjs` 覆盖：首次初始化、添加账号、真实目标站点失败登录（无效凭据 → 401 → 日志）、账号详情抽屉、批量导入结果、编辑为固定间隔、停用、总览、日志展开、CSV 下载、改密弹窗、登出 / 错误密码 / 重新登录、删除确认，以及移动端布局溢出检查。
+
+> 端到端测试会写入本地 D1 数据；重新运行前可删除 `.wrangler/state/` 重置本地数据。它假设当前尚未初始化管理员。
+
+## 许可
+
+仅供学习与自用；使用前请确认符合 AgentScope Platform 的服务条款及你所在地区的法律法规。

@@ -254,7 +254,7 @@ export default function OverviewPage({ refreshKey, navigate, notify }) {
                   {scheduler.lastTickAt ? (
                     <>
                       {fmtPast(scheduler.lastTickAt, serverTime)}
-                      <small>{fmtDateTime(scheduler.lastTickAt)}</small>
+                      <small>{fmtDateTime(scheduler.lastTickAt, { seconds: false, year: false })}</small>
                     </>
                   ) : (
                     '尚未收到'

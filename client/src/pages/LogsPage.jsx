@@ -303,6 +303,7 @@ export default function LogsPage({ refreshKey, notify, navigate, initialAccountI
         </div>
       ) : (
         <div className={`card table-card ${loading ? 'is-refreshing' : ''}`}>
+          <div className="mobile-scroll-hint">← 左右滑动表格，查看全部列与详情 →</div>
           <div className="table-wrap logs-table-wrap">
             <table className="data-table logs-table">
               <thead>

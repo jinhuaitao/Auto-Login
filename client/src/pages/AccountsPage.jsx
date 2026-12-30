@@ -277,6 +277,7 @@ export default function AccountsPage({ refreshKey, notify, confirm, navigate }) 
         </div>
       ) : (
         <div className="card table-card">
+          <div className="mobile-scroll-hint">← 左右滑动表格，查看全部列与操作 →</div>
           <div className="table-wrap accounts-table-wrap">
             <table className="data-table accounts-table">
               <thead>

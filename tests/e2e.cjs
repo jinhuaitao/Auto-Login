@@ -21,7 +21,11 @@ fs.mkdirSync(OUT, { recursive: true });
   const errors = [];
   page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
   page.on('console', (msg) => {
-    if (msg.type() === 'error') errors.push(`console: ${msg.text()}`);
+    if (msg.type() !== 'error') return;
+    // The negative login test intentionally triggers one 401 response, which
+    // Chrome logs as a failed resource. Everything else is a real error.
+    if (/Failed to load resource: the server responded with a status of 401/.test(msg.text())) return;
+    errors.push(`console: ${msg.text()}`);
   });
 
   const shot = async (name) => {
